@@ -84,11 +84,17 @@ const BobGoShipping = class {
 	/**
 	 * Read a Mustache template's markup out of the widget's DOM.
 	 *
+	 * Only a script tag of type text/mustache counts. WordPress strips script
+	 * tags from the post content of anyone who cannot publish unfiltered HTML,
+	 * so an element an author gives the same id is never used as a template.
+	 *
 	 * @param {string} id - Element id of the template script tag.
 	 * @return {string} The template markup, or an empty string if absent.
 	 */
 	readTemplate( id ) {
-		const template = this.containerEle.querySelector( `#${ id }` );
+		const template = this.containerEle.querySelector(
+			`script#${ id }[type="text/mustache"]`
+		);
 		return template ? template.innerHTML : '';
 	}
 
@@ -773,7 +779,7 @@ const BobGoShipping = class {
 
 				if ( isValidLat && isValidLng ) {
 					const url = `https://maps.google.com/?q=${ latNum },${ lngNum }`;
-					window.open( url, '_blank' );
+					window.open( url, '_blank', 'noopener' );
 				}
 			} );
 		} );

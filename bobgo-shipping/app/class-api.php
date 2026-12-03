@@ -125,11 +125,15 @@ class Api {
 		$timeout = apply_filters( 'bobgo_shipping_api_timeout', 30 );
 		$timeout = min( max( (int) $timeout, 5 ), 60 );
 
+		// Redirects are not followed: a redirect would carry the API key in the
+		// Authorization header to wherever it points. A 3xx comes back as an
+		// unsuccessful response, as it does for the rates-at-checkout calls.
 		$defaults = [
-			'method'    => $method,
-			'headers'   => self::default_headers(),
-			'timeout'   => $timeout,
-			'sslverify' => apply_filters( 'bobgo_shipping_ssl_verify', true ),
+			'method'      => $method,
+			'headers'     => self::default_headers(),
+			'timeout'     => $timeout,
+			'sslverify'   => apply_filters( 'bobgo_shipping_ssl_verify', true ),
+			'redirection' => 0,
 		];
 
 		$args = wp_parse_args( $args, $defaults );

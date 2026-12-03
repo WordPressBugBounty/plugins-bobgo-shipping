@@ -288,8 +288,8 @@ class Activation {
 	 * Action Scheduler callback: (re-)register webhook subscriptions if connected.
 	 *
 	 * Runs outside the activation hook so the remote POST never blocks activation.
-	 * register_subscriptions() is idempotent (it deregisters then registers). See
-	 * Phase 3 #2.
+	 * register_subscriptions() is idempotent (it deregisters then registers), and
+	 * does nothing while no webhook secret is saved. See Phase 3 #2.
 	 *
 	 * @return void
 	 */

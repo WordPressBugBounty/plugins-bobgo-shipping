@@ -10,7 +10,7 @@
  * Text Domain:       bobgo-shipping
  * Requires at least: 6.4
  * Requires PHP:      8.0
- * Version:           4.0.58
+ * Version:           4.0.87
  * WC requires at least: 9.0
  * WC tested up to:   11.1
  * License:           GPLv2 or later
@@ -113,7 +113,7 @@ function bobgo_shipping_conflict_notice() {
 /**
  * Constants.
  */
-define( 'BOBGO_SHIPPING_VERSION', '4.0.58' );
+define( 'BOBGO_SHIPPING_VERSION', '4.0.87' );
 // Internal Directories.
 define( 'BOBGO_SHIPPING_DIR', plugin_dir_path( __FILE__ ) );
 define( 'BOBGO_SHIPPING_APP_DIR', BOBGO_SHIPPING_DIR . 'app' . DIRECTORY_SEPARATOR );

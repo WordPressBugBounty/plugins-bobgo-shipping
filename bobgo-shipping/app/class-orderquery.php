@@ -1,6 +1,6 @@
 <?php
 /**
- * Datastore-safe order meta queries.
+ * Datastore-safe order meta queries and writes.
  *
  * @package BobGo_Shipping
  */
@@ -78,6 +78,39 @@ class OrderQuery {
 		}
 
 		return $query;
+	}
+
+	/**
+	 * Write an order's pending meta changes without saving the order.
+	 *
+	 * For the plugin's own bookkeeping (when the order was last reconciled, when
+	 * Bob Go last reported on it), which nothing outside the plugin needs to hear
+	 * about. A full save fires woocommerce_update_order, the hook behind the
+	 * store's "Order updated" webhooks, so an integration such as Stock2Shop is
+	 * sent an order nothing happened to.
+	 *
+	 * Plain save_meta_data() is not enough on HPOS: after a meta write the
+	 * datastore saves the whole order to move its modified date, unless the
+	 * documented filter below says not to. The CPT datastore writes meta directly
+	 * and needs no help. Pending changes to the order's own fields are not
+	 * written here.
+	 *
+	 * @param \WC_Order $order The order holding the meta changes.
+	 * @return void
+	 */
+	public static function save_meta_without_order_update( \WC_Order $order ): void {
+		$skip_full_save = static function (): bool {
+			return false;
+		};
+
+		// Last in line, so no other callback turns the full save back on.
+		add_filter( 'woocommerce_orders_table_datastore_should_save_after_meta_change', $skip_full_save, PHP_INT_MAX );
+
+		try {
+			$order->save_meta_data();
+		} finally {
+			remove_filter( 'woocommerce_orders_table_datastore_should_save_after_meta_change', $skip_full_save, PHP_INT_MAX );
+		}
 	}
 
 	/**

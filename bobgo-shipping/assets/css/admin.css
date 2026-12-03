@@ -466,6 +466,12 @@
 	margin: 0;
 }
 
+/* A hint under a settings field, rather than under a status card */
+.bobgo-field-hint {
+	max-width: 640px;
+	margin-top: 8px;
+}
+
 /* Collapsed runbook under a hint */
 .bobgo-status-steps {
 	margin-top: 8px;

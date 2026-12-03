@@ -1,18 +1,14 @@
 /**
  * Sanitize HTML before insertion via innerHTML.
  *
- * Defense in depth for the tracking widget: API responses go through a
- * Mustache template and are then handed to innerHTML. Even though the
- * upstream is trusted, we strip anything that could execute script or
- * exfiltrate data if a payload were ever malformed or compromised.
- *
- * Strategy (allowlist where it matters, deny-by-default elsewhere):
- *   - <script>, <iframe>, <object>, <embed>, <link>, <meta>, <base> removed.
- *   - Any attribute starting with "on" is removed (event handlers).
- *   - href / src / xlink:href / formaction are validated against a small
- *     allowlist of safe schemes (http, https, mailto, tel) plus
- *     site-relative paths and fragments.
- *   - srcset is removed — it would need full URL parsing to validate.
+ * Defence in depth for markup the plugin builds itself: the tracking widget's
+ * rendered Mustache templates, and the rate descriptions at checkout. Only the
+ * tags and attributes in ALLOWED_ATTRIBUTES survive:
+ *   - An element that is not allowed is replaced by its children, which are
+ *     sanitized in turn, so its text is kept and its markup is not.
+ *   - Comments and every other node that is not an element or text are removed.
+ *   - href and src keep only http, https, mailto and tel URLs, site-relative
+ *     paths and fragments.
  *   - style is kept, minus any declaration whose value fetches a remote
  *     resource (see sanitizeStyleAttribute).
  *
@@ -20,19 +16,43 @@
  * @return {string} Sanitized HTML safe for innerHTML.
  */
 
-const FORBIDDEN_TAGS = [
-	'script',
-	'iframe',
-	'object',
-	'embed',
-	'link',
-	'meta',
-	'base',
-];
+const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml';
+const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
 
-const URL_ATTRS = [ 'href', 'src', 'xlink:href', 'formaction' ];
+// Every tag and attribute the plugin's own markup uses: the templates in
+// app/templates/shipping-template.php, plus p and ul from the rate descriptions
+// built by WooCommerce::format_description_output(). A tag or attribute either
+// one starts using has to be added here, or it is stripped on render. Keyed by
+// namespace, so an allowed name parsed into SVG or MathML is not let through.
+const ALLOWED_ATTRIBUTES = {
+	[ HTML_NAMESPACE ]: {
+		a: [ 'class', 'href', 'target' ],
+		br: [],
+		div: [ 'class', 'style' ],
+		img: [ 'alt', 'src', 'style', 'title' ],
+		li: [],
+		ol: [ 'class' ],
+		p: [ 'class' ],
+		span: [ 'class', 'direction-lat', 'direction-lng', 'id' ],
+		strong: [],
+		ul: [ 'class' ],
+	},
+	[ SVG_NAMESPACE ]: {
+		path: [ 'd', 'fill' ],
+		svg: [
+			'aria-hidden',
+			'class',
+			'data-icon',
+			'data-prefix',
+			'focusable',
+			'role',
+			'viewBox',
+			'xmlns',
+		],
+	},
+};
 
-const STRIPPED_ATTRS = [ 'srcset' ];
+const URL_ATTRIBUTES = [ 'href', 'src' ];
 
 const SAFE_URL_RE = /^(?:(?:https?|mailto|tel):|[/#?])/i;
 
@@ -81,48 +101,92 @@ function sanitizeStyleAttribute( el ) {
 	}
 }
 
+/**
+ * The attributes an element may keep, or null when the element is not allowed.
+ *
+ * @param {Element} el - Element to look up.
+ * @return {string[]|null} Allowed attribute names.
+ */
+function getAllowedAttributes( el ) {
+	const allowedTags = ALLOWED_ATTRIBUTES[ el.namespaceURI ];
+	const isAllowed =
+		allowedTags &&
+		Object.prototype.hasOwnProperty.call( allowedTags, el.localName );
+	return isAllowed ? allowedTags[ el.localName ] : null;
+}
+
+/**
+ * Remove every attribute not on the element's allow-list, and the unsafe values
+ * of the ones that are.
+ *
+ * @param {Element}  el                - Element to filter.
+ * @param {string[]} allowedAttributes - Attribute names the element may keep.
+ */
+function sanitizeAttributes( el, allowedAttributes ) {
+	// Snapshot attribute names: removeAttribute mutates the live list.
+	const names = Array.from( el.attributes, ( attr ) => attr.name );
+
+	names.forEach( ( name ) => {
+		if ( ! allowedAttributes.includes( name ) ) {
+			el.removeAttribute( name );
+			return;
+		}
+
+		if ( name === 'style' ) {
+			sanitizeStyleAttribute( el );
+			return;
+		}
+
+		if (
+			URL_ATTRIBUTES.includes( name ) &&
+			! isSafeUrl( el.getAttribute( name ) )
+		) {
+			el.removeAttribute( name );
+		}
+	} );
+}
+
+/**
+ * Sanitize a node's children in place, deepest first, so an element that is
+ * unwrapped hands up children that have already been filtered.
+ *
+ * @param {Node} parent - Node whose children should be sanitized.
+ */
+function sanitizeChildren( parent ) {
+	Array.from( parent.childNodes ).forEach( ( node ) => {
+		if ( node.nodeType === Node.TEXT_NODE ) {
+			return;
+		}
+
+		if ( node.nodeType !== Node.ELEMENT_NODE ) {
+			node.remove();
+			return;
+		}
+
+		sanitizeChildren( node );
+
+		const allowedAttributes = getAllowedAttributes( node );
+		if ( ! allowedAttributes ) {
+			node.replaceWith( ...node.childNodes );
+			return;
+		}
+
+		sanitizeAttributes( node, allowedAttributes );
+	} );
+}
+
 export default function sanitizeHtml( html ) {
 	if ( ! html || typeof html !== 'string' ) {
 		return '';
 	}
 
-	const temp = document.createElement( 'div' );
+	// Parsed in a document with no window, so nothing in the markup loads or
+	// runs before it has been sanitized.
+	const inertDocument = document.implementation.createHTMLDocument( '' );
+	const temp = inertDocument.createElement( 'div' );
 	temp.innerHTML = html;
 
-	FORBIDDEN_TAGS.forEach( ( tag ) => {
-		temp.querySelectorAll( tag ).forEach( ( el ) => el.remove() );
-	} );
-
-	temp.querySelectorAll( '*' ).forEach( ( el ) => {
-		// Snapshot attribute names — removeAttribute mutates the live list.
-		const names = Array.from( el.attributes, ( attr ) => attr.name );
-
-		names.forEach( ( name ) => {
-			const lower = name.toLowerCase();
-
-			if ( lower.startsWith( 'on' ) ) {
-				el.removeAttribute( name );
-				return;
-			}
-
-			if ( STRIPPED_ATTRS.includes( lower ) ) {
-				el.removeAttribute( name );
-				return;
-			}
-
-			if ( lower === 'style' ) {
-				sanitizeStyleAttribute( el );
-				return;
-			}
-
-			if ( URL_ATTRS.includes( lower ) ) {
-				const value = el.getAttribute( name );
-				if ( ! isSafeUrl( value ) ) {
-					el.removeAttribute( name );
-				}
-			}
-		} );
-	} );
+	sanitizeChildren( temp );
 
 	return temp.innerHTML;
 }

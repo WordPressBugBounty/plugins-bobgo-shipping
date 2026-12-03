@@ -36,9 +36,52 @@ class Reconciliation {
 	const HOOK_FULL_RECONCILIATION_BATCH = 'bobgo_full_reconciliation_batch';
 
 	/**
-	 * Option key for last reconciliation timestamp.
+	 * Option key for the last time the hourly background job completed, whether
+	 * or not it checked orders on that run. The Overview reads it to tell a
+	 * running job from a stalled one.
 	 */
 	const OPTION_LAST_RECONCILIATION = 'bobgo_last_reconciliation';
+
+	/**
+	 * Option key for the last time the automatic order check ran.
+	 */
+	const OPTION_LAST_ORDER_CHECK = 'bobgo_last_order_check';
+
+	/**
+	 * Key in the `bobgo` option holding how often the automatic order check runs.
+	 */
+	const SETTING_FREQUENCY = 'reconciliation_frequency';
+
+	/**
+	 * The frequency a store has until it chooses another.
+	 */
+	const FREQUENCY_DEFAULT = 'hourly';
+
+	/**
+	 * The frequency that turns the automatic order check off.
+	 */
+	const FREQUENCY_OFF = 'off';
+
+	/**
+	 * Time between automatic order checks for each frequency, in seconds.
+	 *
+	 * The background job itself runs hourly at every setting, because it also
+	 * checks the Bob Go webhook subscriptions. The frequency decides only which
+	 * of its runs check orders.
+	 */
+	const FREQUENCY_INTERVALS = [
+		'hourly'     => HOUR_IN_SECONDS,
+		'twicedaily' => 12 * HOUR_IN_SECONDS,
+		'daily'      => DAY_IN_SECONDS,
+	];
+
+	/**
+	 * How far short of its interval an order check may run and still count as
+	 * due. The hourly job drifts with WP-Cron traffic, so the run that should
+	 * check orders can land a few minutes early; without this it would wait for
+	 * the next run, an hour later.
+	 */
+	const DUE_TOLERANCE = 30 * MINUTE_IN_SECONDS;
 
 	/**
 	 * Active order statuses used for reconciliation queries.
@@ -99,8 +142,11 @@ class Reconciliation {
 	}
 
 	/**
-	 * Handle hourly reconciliation.
-	 * Queries active local orders and refreshes fulfillment data from Bob Go.
+	 * Handle the hourly background job.
+	 *
+	 * Webhook housekeeping runs on every run. The order check, which queries
+	 * active local orders and refreshes their fulfillment data from Bob Go, runs
+	 * as often as the store's frequency setting says.
 	 */
 	public static function handle_reconciliation(): void {
 		// Defensive sweep: remove any legacy v3-era WC webhooks that reappeared
@@ -126,7 +172,96 @@ class Reconciliation {
 		// cleared Action Scheduler queue) while orders still hold their links.
 		LinkAudit::maybe_resume_reset();
 
-		self::run_reconciliation();
+		// Everything above runs on every pass. The order check runs as often as
+		// the store has chosen, or not at all.
+		$last_order_check = (string) get_option( self::OPTION_LAST_ORDER_CHECK, '' );
+		if ( self::is_order_check_due( self::get_frequency(), $last_order_check, time() ) ) {
+			self::run_reconciliation();
+		}
+
+		update_option( self::OPTION_LAST_RECONCILIATION, gmdate( 'c' ), false );
+	}
+
+	/**
+	 * The store's chosen frequency for the automatic order check.
+	 *
+	 * @return string A key of FREQUENCY_INTERVALS, or FREQUENCY_OFF.
+	 */
+	public static function get_frequency(): string {
+		$options   = WooCommerce::get_options();
+		$frequency = (string) ( $options[ self::SETTING_FREQUENCY ] ?? self::FREQUENCY_DEFAULT );
+
+		return self::is_valid_frequency( $frequency ) ? $frequency : self::FREQUENCY_DEFAULT;
+	}
+
+	/**
+	 * Whether a value is one of the frequencies the setting accepts.
+	 *
+	 * @param string $frequency Value to check.
+	 * @return bool
+	 */
+	public static function is_valid_frequency( string $frequency ): bool {
+		return self::FREQUENCY_OFF === $frequency || isset( self::FREQUENCY_INTERVALS[ $frequency ] );
+	}
+
+	/**
+	 * Whether this run of the hourly background job should check orders.
+	 *
+	 * @param string $frequency        The store's frequency, from get_frequency().
+	 * @param string $last_order_check ISO-8601 time of the last order check, '' if never.
+	 * @param int    $now              Current Unix timestamp.
+	 * @return bool
+	 */
+	public static function is_order_check_due( string $frequency, string $last_order_check, int $now ): bool {
+		if ( self::FREQUENCY_OFF === $frequency ) {
+			return false;
+		}
+
+		$interval = self::FREQUENCY_INTERVALS[ $frequency ] ?? self::FREQUENCY_INTERVALS[ self::FREQUENCY_DEFAULT ];
+
+		// Hourly checks on every run of the hourly job, as it always has.
+		if ( $interval <= HOUR_IN_SECONDS ) {
+			return true;
+		}
+
+		$last_checked_at = strtotime( $last_order_check );
+		if ( false === $last_checked_at ) {
+			return true;
+		}
+
+		return ( $now - $last_checked_at ) >= ( $interval - self::DUE_TOLERANCE );
+	}
+
+	/**
+	 * When the automatic order check is expected to run next.
+	 *
+	 * The check only runs inside the hourly background job, so this is the first
+	 * of that job's coming runs that is_order_check_due() would let check orders.
+	 * It is an estimate: WP-Cron moves each run with site traffic.
+	 *
+	 * @param string $frequency        The store's frequency, from get_frequency().
+	 * @param string $last_order_check ISO-8601 time of the last order check, '' if never.
+	 * @param int    $next_job_run     Unix timestamp of the next background job run.
+	 * @return int|null Unix timestamp, or null when the order check is off.
+	 */
+	public static function next_order_check_at( string $frequency, string $last_order_check, int $next_job_run ): ?int {
+		if ( self::FREQUENCY_OFF === $frequency ) {
+			return null;
+		}
+
+		$interval        = self::FREQUENCY_INTERVALS[ $frequency ] ?? self::FREQUENCY_INTERVALS[ self::FREQUENCY_DEFAULT ];
+		$last_checked_at = strtotime( $last_order_check );
+
+		if ( $interval <= HOUR_IN_SECONDS || false === $last_checked_at ) {
+			return $next_job_run;
+		}
+
+		$due_at = $last_checked_at + $interval - self::DUE_TOLERANCE;
+		if ( $due_at <= $next_job_run ) {
+			return $next_job_run;
+		}
+
+		return $next_job_run + (int) ceil( ( $due_at - $next_job_run ) / HOUR_IN_SECONDS ) * HOUR_IN_SECONDS;
 	}
 
 	/**
@@ -234,16 +369,7 @@ class Reconciliation {
 				continue;
 			}
 
-			$changed = false;
-			$success = Webhook::refresh_fulfillment_data( $order, $order_ref, $changed );
-			// Advance the marker even on failure so one persistently-failing order
-			// can't monopolise the batch; the fairness queue keeps cycling.
-			$order->update_meta_data( '_bobgo_last_reconciled', gmdate( 'c' ) );
-			$order->save();
-
-			// Count only orders that actually changed, so the "N updated" log/payload
-			// is no longer inflated by no-op refreshes. See QA #7.
-			if ( $success && $changed ) {
+			if ( self::reconcile_order( $order, $order_ref ) ) {
 				++$reconciled;
 			}
 		}
@@ -402,6 +528,29 @@ class Reconciliation {
 	}
 
 	/**
+	 * Refresh one order from Bob Go and move it to the back of the fairness queue.
+	 *
+	 * @param \WC_Order $order     The order, freshly loaded.
+	 * @param string    $order_ref Its Bob Go order reference.
+	 * @return bool True when its shipment data changed. Counts only real changes,
+	 *              so the "N updated" log and payload are not inflated by no-op
+	 *              refreshes. See QA #7.
+	 */
+	private static function reconcile_order( \WC_Order $order, string $order_ref ): bool {
+		$changed = false;
+		$success = Webhook::refresh_fulfillment_data( $order, $order_ref, $changed );
+
+		// Advance the marker even on failure so one persistently-failing order
+		// can't monopolise the batch; the fairness queue keeps cycling. It is the
+		// plugin's own bookkeeping, so it is written without saving the order:
+		// a save fires the store's "Order updated" webhooks (ticket #53).
+		$order->update_meta_data( '_bobgo_last_reconciled', gmdate( 'c' ) );
+		OrderQuery::save_meta_without_order_update( $order );
+
+		return $success && $changed;
+	}
+
+	/**
 	 * Run the incremental reconciliation process.
 	 *
 	 * Selects active orders with a Bob Go order ref, prioritised by least-recently
@@ -440,21 +589,12 @@ class Reconciliation {
 
 			++$checked;
 
-			$changed = false;
-			$success = Webhook::refresh_fulfillment_data( $order, $order_ref, $changed );
-			// Advance the marker even on failure so one persistently-failing order
-			// can't monopolise the batch; the fairness queue keeps cycling.
-			$order->update_meta_data( '_bobgo_last_reconciled', gmdate( 'c' ) );
-			$order->save();
-
-			// Count only orders that actually changed, so the "N updated" log/payload
-			// is no longer inflated by no-op refreshes. See QA #7.
-			if ( $success && $changed ) {
+			if ( self::reconcile_order( $order, $order_ref ) ) {
 				++$reconciled;
 			}
 		}
 
-		update_option( self::OPTION_LAST_RECONCILIATION, gmdate( 'c' ), false );
+		update_option( self::OPTION_LAST_ORDER_CHECK, gmdate( 'c' ), false );
 
 		self::log( "Reconciliation (incremental) complete: {$reconciled} orders updated out of {$checked} checked.", 'info' );
 

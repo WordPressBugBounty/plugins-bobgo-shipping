@@ -371,6 +371,8 @@ class SettingsPage {
 				return __( 'This store is not connected to Bob Go yet', 'bobgo-shipping' );
 
 			case 'webhooks.not_registered':
+			case 'webhooks.no_secret':
+			case 'webhooks.secret_mismatch':
 				return __( 'Updates from Bob Go are not reaching this store', 'bobgo-shipping' );
 
 			case 'order_push.failing':
@@ -453,6 +455,16 @@ class SettingsPage {
 			case 'webhooks.not_registered':
 				return __( 'Bob Go has no webhook subscription for this store, so shipment and tracking updates cannot be delivered back to it.', 'bobgo-shipping' );
 
+			case 'webhooks.no_secret':
+				return __( 'No webhook secret is saved, so this store refuses every update Bob Go sends and webhooks are not registered. Shipment and tracking updates will not arrive until the secret is saved.', 'bobgo-shipping' );
+
+			case 'webhooks.secret_mismatch':
+				return sprintf(
+					/* translators: %s: relative time, e.g. "3 days ago". */
+					__( 'Updates from Bob Go are being refused because their signature does not match the webhook secret saved here. The first was refused %s. Webhooks are not re-registered until the secret is saved again, because Bob Go would only disable them again.', 'bobgo-shipping' ),
+					self::relative_time( (int) ( $signal['since'] ?? 0 ) )
+				);
+
 			case 'order_push.failing':
 				$event = (string) ( $signal['last_failure_event'] ?? '' );
 
@@ -499,7 +511,7 @@ class SettingsPage {
 			case 'queue.not_scheduled':
 				return [
 					__( 'Open the Connection tab and press Save Connection. Saving re-schedules the background jobs.', 'bobgo-shipping' ),
-					__( 'Reload this page and check that Queue reads Running and Last Completed Check fills in within the hour.', 'bobgo-shipping' ),
+					__( 'Reload this page and check that Queue reads Running and Last Background Job fills in within the hour.', 'bobgo-shipping' ),
 				];
 
 			case 'queue.stalled':
@@ -557,6 +569,13 @@ class SettingsPage {
 					__( 'If that fails, check that this store is reachable from the internet — Bob Go delivers updates to its WordPress REST URL.', 'bobgo-shipping' ),
 				];
 
+			case 'webhooks.no_secret':
+			case 'webhooks.secret_mismatch':
+				return [
+					__( 'In Bob Go, open Settings → Webhook subscriptions and copy the webhook secret. If there is none, create one. Creating or regenerating it replaces the previous one, so copy the one shown now.', 'bobgo-shipping' ),
+					__( 'Paste it into Webhook Secret on the Connection tab and press Save Connection. Saving the secret registers the webhooks.', 'bobgo-shipping' ),
+				];
+
 			case 'order_push.failing':
 				return [
 					__( 'Open the sync log on the Advanced tab and read the response on the most recent failure.', 'bobgo-shipping' ),
@@ -602,6 +621,8 @@ class SettingsPage {
 			case 'connection.no_key':
 			case 'connection.rejected':
 			case 'webhooks.not_registered':
+			case 'webhooks.no_secret':
+			case 'webhooks.secret_mismatch':
 				return [
 					'url'   => $connection_tab_url,
 					'label' => __( 'Open the Connection tab', 'bobgo-shipping' ),
@@ -735,6 +756,34 @@ class SettingsPage {
 					'url'     => $connection_tab_url,
 					'link'    => __( 'Re-register webhooks', 'bobgo-shipping' ),
 					'problem' => 'webhooks.not_registered',
+				];
+				break;
+
+			case 'no_secret':
+				$webhooks_text   = __( 'Webhook secret missing', 'bobgo-shipping' );
+				$webhooks_detail = '';
+				$hints[]         = [
+					'state'   => $webhooks['state'],
+					'text'    => __( 'No webhook secret is saved, so updates from Bob Go are refused and webhooks are not registered.', 'bobgo-shipping' ),
+					'url'     => $connection_tab_url,
+					'link'    => __( 'Add the webhook secret', 'bobgo-shipping' ),
+					'problem' => 'webhooks.no_secret',
+				];
+				break;
+
+			case 'secret_mismatch':
+				$webhooks_text   = __( 'Secret does not match', 'bobgo-shipping' );
+				$webhooks_detail = sprintf(
+					/* translators: %s: relative time, e.g. "3 days ago". */
+					__( 'First refused %s', 'bobgo-shipping' ),
+					self::relative_time( (int) $webhooks['since'] )
+				);
+				$hints[] = [
+					'state'   => $webhooks['state'],
+					'text'    => __( 'Updates from Bob Go are refused because the webhook secret saved here does not match the one in Bob Go.', 'bobgo-shipping' ),
+					'url'     => $connection_tab_url,
+					'link'    => __( 'Update the webhook secret', 'bobgo-shipping' ),
+					'problem' => 'webhooks.secret_mismatch',
 				];
 				break;
 
@@ -1057,17 +1106,17 @@ class SettingsPage {
 				$queue_detail = $queue['next_run'] > 0
 					? sprintf(
 						/* translators: %s: relative time, e.g. "in 20 minutes". */
-						__( 'Next check %s', 'bobgo-shipping' ),
+						__( 'Next background job run %s', 'bobgo-shipping' ),
 						self::relative_time( (int) $queue['next_run'] )
 					)
-					: __( 'A check is in progress', 'bobgo-shipping' );
+					: __( 'A background job run is in progress', 'bobgo-shipping' );
 				break;
 		}
 
 		switch ( $check['code'] ) {
 			case 'never':
 				$check_text   = __( 'Never', 'bobgo-shipping' );
-				$check_detail = __( 'The hourly check has not completed on this store', 'bobgo-shipping' );
+				$check_detail = __( 'The hourly background job has not completed on this store', 'bobgo-shipping' );
 				break;
 
 			case 'stale':
@@ -1077,8 +1126,50 @@ class SettingsPage {
 
 			default:
 				$check_text   = self::since_text( (string) $check['last_run'] );
-				$check_detail = __( 'Reconciliation and webhook health', 'bobgo-shipping' );
+				$check_detail = __( 'Webhook health, and orders when a check is due', 'bobgo-shipping' );
 				break;
+		}
+
+		$order_check = $health['order_check'];
+
+		switch ( $order_check['code'] ) {
+			case 'off':
+				$order_check_text   = self::frequency_labels()[ Reconciliation::FREQUENCY_OFF ];
+				$order_check_detail = __( 'Automatic order checks off', 'bobgo-shipping' );
+				break;
+
+			case 'not_estimated':
+				$order_check_text   = self::frequency_labels()[ $order_check['frequency'] ];
+				$order_check_detail = $order_check['connected']
+					? __( 'Next check not estimated until the queue runs on schedule', 'bobgo-shipping' )
+					: __( 'No order check runs until the store is connected', 'bobgo-shipping' );
+				break;
+
+			default:
+				$order_check_text   = self::frequency_labels()[ $order_check['frequency'] ];
+				$order_check_detail = (int) $order_check['next_check'] <= time()
+					? __( 'Next check due now', 'bobgo-shipping' )
+					: sprintf(
+						/* translators: %s: date and time in the store's timezone. */
+						__( 'Next check about %s', 'bobgo-shipping' ),
+						self::store_time_text( (int) $order_check['next_check'] )
+					);
+				break;
+		}
+
+		$last_order_check_at = '' !== $order_check['last_check'] ? strtotime( (string) $order_check['last_check'] ) : false;
+		if ( false === $last_order_check_at ) {
+			$last_order_check_text = __( 'Not yet', 'bobgo-shipping' );
+			if ( 'off' === $order_check['code'] ) {
+				$last_order_check_detail = __( 'No automatic order check has run on this store', 'bobgo-shipping' );
+			} elseif ( ! $order_check['connected'] ) {
+				$last_order_check_detail = __( 'No order check runs until the store is connected', 'bobgo-shipping' );
+			} else {
+				$last_order_check_detail = __( 'The first check runs with the next due background job', 'bobgo-shipping' );
+			}
+		} else {
+			$last_order_check_text   = self::store_time_text( $last_order_check_at );
+			$last_order_check_detail = self::relative_time( $last_order_check_at );
 		}
 
 		// WordPress's own scheduler, stated in its own right. Action Scheduler is
@@ -1175,7 +1266,9 @@ class SettingsPage {
 				: __( 'Queued, not yet sent to Bob Go', 'bobgo-shipping' )
 		);
 		self::render_status_item( __( 'WordPress Cron', 'bobgo-shipping' ), $cron['state'], $cron_text, '', $cron_detail );
-		self::render_status_item( __( 'Last Completed Check', 'bobgo-shipping' ), $check['state'], $check_text, '', $check_detail );
+		self::render_status_item( __( 'Last Background Job', 'bobgo-shipping' ), $check['state'], $check_text, '', $check_detail );
+		self::render_status_item( __( 'Automatic Order Checks', 'bobgo-shipping' ), $order_check['state'], $order_check_text, '', $order_check_detail );
+		self::render_status_item( __( 'Last Automatic Order Check', 'bobgo-shipping' ), $order_check['state'], $last_order_check_text, '', $last_order_check_detail );
 		echo '</div>';
 		self::render_status_hints( $hints );
 		self::render_card_end();
@@ -1362,6 +1455,30 @@ class SettingsPage {
 	}
 
 	/**
+	 * A time as a date and time in the store's timezone, in the store's formats.
+	 *
+	 * @param int $timestamp Unix timestamp.
+	 * @return string
+	 */
+	private static function store_time_text( int $timestamp ): string {
+		return (string) wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $timestamp );
+	}
+
+	/**
+	 * The automatic order check frequencies, as a merchant reads them.
+	 *
+	 * @return array<string, string> Frequency => label.
+	 */
+	private static function frequency_labels(): array {
+		return [
+			'hourly'                      => __( 'Every hour', 'bobgo-shipping' ),
+			'twicedaily'                  => __( 'Twice a day', 'bobgo-shipping' ),
+			'daily'                       => __( 'Once a day', 'bobgo-shipping' ),
+			Reconciliation::FREQUENCY_OFF => __( 'Off', 'bobgo-shipping' ),
+		];
+	}
+
+	/**
 	 * Human-readable relative time, in either direction.
 	 *
 	 * @param int $timestamp Unix timestamp.
@@ -1466,8 +1583,17 @@ class SettingsPage {
 							<?php endif; ?>
 						</div>
 						<p class="description">
-							<?php esc_html_e( 'Used to verify that incoming webhooks really come from Bob Go. Generate this in your Bob Go workspace under Settings → Webhook subscriptions. Without it, all webhooks will be rejected.', 'bobgo-shipping' ); ?>
+							<?php esc_html_e( 'Used to verify that incoming webhooks really come from Bob Go. Generate this in your Bob Go workspace under Settings → Webhook subscriptions. Without it, webhooks are not registered and every update from Bob Go is refused.', 'bobgo-shipping' ); ?>
 						</p>
+						<?php if ( $has_api_key && ! $has_webhook_secret ) : ?>
+							<div class="bobgo-status-hint bobgo-status-hint--error bobgo-field-hint">
+								<p class="bobgo-status-hint-text"><?php esc_html_e( 'No webhook secret is saved, so updates from Bob Go are refused and webhooks are not registered. Copy the webhook secret from Settings → Webhook subscriptions in Bob Go, paste it here and press Save Connection.', 'bobgo-shipping' ); ?></p>
+							</div>
+						<?php elseif ( $has_api_key && Webhook::signature_rejected_since() > 0 ) : ?>
+							<div class="bobgo-status-hint bobgo-status-hint--error bobgo-field-hint">
+								<p class="bobgo-status-hint-text"><?php esc_html_e( 'Updates from Bob Go are refused because this webhook secret does not match the one in Bob Go. Copy the current webhook secret from Settings → Webhook subscriptions in Bob Go, paste it here and press Save Connection.', 'bobgo-shipping' ); ?></p>
+							</div>
+						<?php endif; ?>
 					</td>
 				</tr>
 				<tr>
@@ -2295,6 +2421,47 @@ class SettingsPage {
 		}
 		self::render_card_end();
 
+		// Automatic Reconciliation Card.
+		$frequency        = Reconciliation::get_frequency();
+		$frequency_labels = self::frequency_labels();
+
+		$frequency_labels[ Reconciliation::FREQUENCY_DEFAULT ] = sprintf(
+			/* translators: %s: frequency, e.g. "Every hour". */
+			__( '%s (default)', 'bobgo-shipping' ),
+			$frequency_labels[ Reconciliation::FREQUENCY_DEFAULT ]
+		);
+		self::render_card_start(
+			__( 'Automatic Reconciliation', 'bobgo-shipping' ),
+			__( 'Bob Go sends every shipment and tracking update to this store as it happens. The automatic check is a safety net: it asks Bob Go about active orders in case an update was missed, and changes an order only when something about it has changed.', 'bobgo-shipping' )
+		);
+		?>
+		<form method="post" action="">
+			<?php wp_nonce_field( self::NONCE_ACTION, self::NONCE_FIELD ); ?>
+			<input type="hidden" name="bobgo_action" value="save_reconciliation">
+
+			<table class="form-table" role="presentation">
+				<tr>
+					<th scope="row">
+						<label for="bobgo_reconciliation_frequency"><?php esc_html_e( 'Check orders', 'bobgo-shipping' ); ?></label>
+					</th>
+					<td>
+						<select name="bobgo_reconciliation_frequency" id="bobgo_reconciliation_frequency">
+							<?php foreach ( $frequency_labels as $value => $label ) : ?>
+								<option value="<?php echo esc_attr( $value ); ?>" <?php selected( $frequency, $value ); ?>><?php echo esc_html( $label ); ?></option>
+							<?php endforeach; ?>
+						</select>
+						<p class="description">
+							<?php esc_html_e( 'Checking less often means a missed update takes longer to appear. Updates from Bob Go, the webhook health check and Force Full Reconciliation keep working at every setting.', 'bobgo-shipping' ); ?>
+						</p>
+					</td>
+				</tr>
+			</table>
+
+			<?php submit_button( __( 'Save Settings', 'bobgo-shipping' ) ); ?>
+		</form>
+		<?php
+		self::render_card_end();
+
 		// Force Full Reconciliation Card.
 		$is_connected = Api::is_connected();
 		self::render_card_start(
@@ -2378,6 +2545,9 @@ class SettingsPage {
 				break;
 			case 'force_reconciliation':
 				self::process_force_reconciliation();
+				break;
+			case 'save_reconciliation':
+				self::process_save_reconciliation();
 				break;
 			case 'save_vendor_settings':
 				self::process_save_vendor_settings();
@@ -3002,10 +3172,16 @@ class SettingsPage {
 			$api_key_changed = true;
 		}
 
+		// A recorded signature mismatch was about the old secret, so any change to
+		// it starts over: the next delivery shows whether the new one matches.
+		$webhook_secret_entered = false;
 		if ( $clear_webhook_secret ) {
 			Api::save_webhook_secret( '' );
+			Webhook::clear_signature_rejection();
 		} elseif ( '' !== $posted_webhook_secret ) {
 			Api::save_webhook_secret( $posted_webhook_secret );
+			Webhook::clear_signature_rejection();
+			$webhook_secret_entered = true;
 		}
 
 		$current_api_key = Api::get_api_key();
@@ -3060,10 +3236,16 @@ class SettingsPage {
 					LinkAudit::schedule_link_reset( 'connection re-saved while a link reset was part-way through', true );
 				}
 
-				$webhook_result = Webhook::register_subscriptions();
+				$has_webhook_secret = '' !== Api::get_webhook_secret();
+				$webhook_result     = $has_webhook_secret ? Webhook::register_subscriptions() : [];
 				Reconciliation::schedule();
 				Reconciliation::schedule_purge();
-				if ( ! empty( $webhook_result['success'] ) ) {
+				if ( ! $has_webhook_secret ) {
+					// Saving a key is the merchant reconnecting, even before the secret
+					// is in, so a past deliberate disconnect no longer describes the store.
+					Webhook::mark_deliberately_disconnected( false );
+					self::add_settings_message( __( 'Connection saved, but webhooks were not registered because no webhook secret is saved. Copy the webhook secret from Settings → Webhook subscriptions in Bob Go, paste it here and press Save Connection. Until then, order and shipment updates from Bob Go will not reach this store.', 'bobgo-shipping' ), 'warning' );
+				} elseif ( ! empty( $webhook_result['success'] ) ) {
 					self::add_settings_message( __( 'Connection saved successfully.', 'bobgo-shipping' ), 'success' );
 				} else {
 					self::add_settings_message(
@@ -3080,6 +3262,23 @@ class SettingsPage {
 			self::add_settings_message( __( 'API key cleared.', 'bobgo-shipping' ), 'warning' );
 		} elseif ( ! $save_ok ) {
 			self::add_settings_message( __( 'Failed to save connection.', 'bobgo-shipping' ), 'error' );
+		} elseif ( $webhook_secret_entered && '' !== $current_api_key ) {
+			// A new secret is the fix for a store that had none and for one whose
+			// deliveries were refused for their signature. Register now: neither
+			// will be registered by anything else until the key changes.
+			$webhook_result = Webhook::register_subscriptions();
+			if ( $webhook_result['success'] ) {
+				self::add_settings_message( __( 'Webhook secret saved and webhooks registered.', 'bobgo-shipping' ), 'success' );
+			} else {
+				self::add_settings_message(
+					sprintf(
+						/* translators: %s: webhook registration error message */
+						__( 'Webhook secret saved. %s Order and shipment updates from Bob Go will not be received until this is resolved.', 'bobgo-shipping' ),
+						$webhook_result['message']
+					),
+					'warning'
+				);
+			}
 		} else {
 			self::add_settings_message( __( 'Settings saved.', 'bobgo-shipping' ), 'success' );
 		}
@@ -3154,6 +3353,36 @@ class SettingsPage {
 		WooCommerce::clear_options_cache();
 
 		self::add_settings_message( __( 'Notification settings saved.', 'bobgo-shipping' ), 'success' );
+	}
+
+	/**
+	 * Process saving how often the automatic order check runs.
+	 */
+	private static function process_save_reconciliation(): void {
+		if ( ! self::verify_nonce( self::NONCE_FIELD, self::NONCE_ACTION ) ) {
+			return;
+		}
+
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			return;
+		}
+
+		// phpcs:disable WordPress.Security.NonceVerification.Missing -- Nonce verified at method entry via self::verify_nonce().
+		$frequency = isset( $_POST['bobgo_reconciliation_frequency'] ) ? sanitize_text_field( wp_unslash( $_POST['bobgo_reconciliation_frequency'] ) ) : '';
+		// phpcs:enable WordPress.Security.NonceVerification.Missing
+
+		if ( ! Reconciliation::is_valid_frequency( $frequency ) ) {
+			self::add_settings_message( __( 'Automatic reconciliation was not saved: choose how often to check orders from the list.', 'bobgo-shipping' ), 'error' );
+			return;
+		}
+
+		$options                                      = self::get_bobgo_options();
+		$options[ Reconciliation::SETTING_FREQUENCY ] = $frequency;
+
+		update_option( 'bobgo', $options );
+		WooCommerce::clear_options_cache();
+
+		self::add_settings_message( __( 'Automatic reconciliation settings saved.', 'bobgo-shipping' ), 'success' );
 	}
 
 	/**

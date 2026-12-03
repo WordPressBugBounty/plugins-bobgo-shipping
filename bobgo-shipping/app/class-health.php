@@ -191,7 +191,7 @@ class Health {
 		$queue = self::queue_counts();
 		$log   = self::log_signals( $log_ready );
 
-		return [
+		$snapshot = [
 			'connection'       => self::connection_state( $has_key, Api::get_connection_health(), Api::get_account_code() ),
 			'environment'      => self::environment_state( SettingsPage::get_current_env() ),
 			'channel'          => self::channel_state( Api::get_store_url() ),
@@ -204,7 +204,9 @@ class Health {
 			'inbound'          => self::inbound_state( $log['inbound'], $log_ready ),
 			'webhooks'         => self::webhooks_state(
 				Webhook::has_registered_subscriptions(),
-				Webhook::is_deliberately_disconnected()
+				Webhook::is_deliberately_disconnected(),
+				'' !== Api::get_webhook_secret(),
+				Webhook::signature_rejected_since()
 			),
 			'queue'            => self::queue_state(
 				function_exists( 'as_next_scheduled_action' ),
@@ -225,6 +227,16 @@ class Health {
 				$now
 			),
 		];
+
+		$snapshot['order_check'] = self::order_check_state(
+			Reconciliation::get_frequency(),
+			(string) get_option( Reconciliation::OPTION_LAST_ORDER_CHECK, '' ),
+			$snapshot['queue'],
+			$has_key,
+			$now
+		);
+
+		return $snapshot;
 	}
 
 	/**
@@ -587,15 +599,37 @@ class Health {
 	 * what made this dashboard untrustworthy. A deliberate disconnect is
 	 * reported as the merchant's own choice, not a fault.
 	 *
-	 * @param bool|null $registered   Recorded registration state, null when unknown.
-	 * @param bool      $disconnected Whether the merchant disconnected on purpose.
+	 * A missing or mismatched secret outranks the registration state: every
+	 * delivery is refused either way, so subscriptions that read as registered
+	 * are only waiting for Bob Go to disable them.
+	 *
+	 * @param bool|null $registered     Recorded registration state, null when unknown.
+	 * @param bool      $disconnected   Whether the merchant disconnected on purpose.
+	 * @param bool      $has_secret     Whether a webhook secret is saved.
+	 * @param int       $rejected_since Unix time Bob Go's deliveries started being
+	 *                                  refused for their signature, 0 when they are not.
 	 * @return array<string, mixed>
 	 */
-	public static function webhooks_state( ?bool $registered, bool $disconnected ): array {
+	public static function webhooks_state( ?bool $registered, bool $disconnected, bool $has_secret = true, int $rejected_since = 0 ): array {
 		if ( $disconnected ) {
 			return [
 				'state' => self::STATE_WARNING,
 				'code'  => 'disconnected',
+			];
+		}
+
+		if ( ! $has_secret ) {
+			return [
+				'state' => self::STATE_ERROR,
+				'code'  => 'no_secret',
+			];
+		}
+
+		if ( $rejected_since > 0 ) {
+			return [
+				'state' => self::STATE_ERROR,
+				'code'  => 'secret_mismatch',
+				'since' => $rejected_since,
 			];
 		}
 
@@ -729,6 +763,73 @@ class Health {
 			'code'     => $stale ? 'stale' : 'recent',
 			'last_run' => $last_run,
 		];
+	}
+
+	/**
+	 * Derive the automatic order check signal: how often it runs, when it last
+	 * ran and when it is expected next.
+	 *
+	 * The hourly background job decides on each run whether to check orders, so
+	 * neither its countdown nor its last completed run says when orders were or
+	 * will be checked. Only the order check's own timestamp does, and only the
+	 * incremental check writes it, so a full reconciliation or a housekeeping-only
+	 * run never shows here.
+	 *
+	 * No time is estimated while the store is not connected, because the job
+	 * skips the order check until it is, or while the queue is not running on
+	 * schedule: the Queue tile already reports why, and a time here would be a
+	 * promise the scheduler is not keeping.
+	 *
+	 * @param string               $frequency        The store's frequency, from Reconciliation::get_frequency().
+	 * @param string               $last_order_check ISO-8601 time of the last order check, '' if never.
+	 * @param array<string, mixed> $queue            Queue signal from queue_state().
+	 * @param bool                 $connected        Whether the store has an API key.
+	 * @param int                  $now              Current Unix timestamp.
+	 * @return array<string, mixed>
+	 */
+	public static function order_check_state( string $frequency, string $last_order_check, array $queue, bool $connected, int $now ): array {
+		$signal = [
+			'frequency'  => $frequency,
+			'last_check' => $last_order_check,
+			'next_check' => 0,
+			'connected'  => $connected,
+		];
+
+		if ( Reconciliation::FREQUENCY_OFF === $frequency ) {
+			return array_merge(
+				$signal,
+				[
+					'state' => self::STATE_NEUTRAL,
+					'code'  => 'off',
+				]
+			);
+		}
+
+		$on_schedule = in_array( $queue['code'], [ 'scheduled', 'running', 'failed_actions' ], true );
+
+		if ( ! $connected || ! $on_schedule ) {
+			return array_merge(
+				$signal,
+				[
+					'state' => self::STATE_NEUTRAL,
+					'code'  => 'not_estimated',
+				]
+			);
+		}
+
+		// A run in progress has no next timestamp yet, with or without failed
+		// actions, so count from now.
+		$next_job_run = (int) $queue['next_run'] > 0 ? (int) $queue['next_run'] : $now;
+
+		$signal['next_check'] = (int) Reconciliation::next_order_check_at( $frequency, $last_order_check, $next_job_run );
+
+		return array_merge(
+			$signal,
+			[
+				'state' => '' === $last_order_check ? self::STATE_NEUTRAL : self::STATE_OK,
+				'code'  => '' === $last_order_check ? 'first_run' : 'scheduled',
+			]
+		);
 	}
 
 	/**

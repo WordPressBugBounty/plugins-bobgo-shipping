@@ -144,6 +144,9 @@ class LinkAudit {
 		'_bobgo_sync_hash',
 		'_bobgo_last_synced',
 		'_bobgo_fulfillment_status',
+		OrderSync::META_ADDRESS_HASH,
+		OrderSync::META_REOPEN_FROM,
+		OrderSync::META_REOPENED_AT,
 	];
 
 	/**
@@ -1096,9 +1099,11 @@ class LinkAudit {
 	 */
 	private static function relink( \WC_Order $order, int $stored, int $verified_id ): void {
 		// Drop the foreign tracking data; the refresh below rebuilds it from
-		// the verified order. Sync status/hash are left alone — they describe
-		// this order's own outbound history, which remains true.
-		foreach ( [ '_bobgo_shipments', '_bobgo_last_webhook', '_bobgo_last_reconciled', '_bobgo_fulfillment_status' ] as $meta_key ) {
+		// the verified order. The reopen time is the foreign order's too, and
+		// kept it would hide the verified order's earlier cancellations. Sync
+		// status/hash are left alone — they describe this order's own outbound
+		// history, which remains true.
+		foreach ( [ '_bobgo_shipments', '_bobgo_last_webhook', '_bobgo_last_reconciled', '_bobgo_fulfillment_status', OrderSync::META_REOPENED_AT ] as $meta_key ) {
 			$order->delete_meta_data( $meta_key );
 		}
 

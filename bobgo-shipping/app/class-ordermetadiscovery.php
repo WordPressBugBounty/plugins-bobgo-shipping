@@ -409,6 +409,12 @@ class OrderMetaDiscovery {
 			wp_send_json_error( [ 'message' => __( 'No meta key provided.', 'bobgo-shipping' ) ] );
 		}
 
+		// Answer only for keys the picker offers, so a blocklisted key such as
+		// _billing_phone or _stripe_customer_id cannot be read through here.
+		if ( ! in_array( $key, self::get_meta_keys(), true ) ) {
+			wp_send_json_error( [ 'message' => __( 'This meta key is not available for custom fields.', 'bobgo-shipping' ) ] );
+		}
+
 		$sample = self::get_sample_value( $key );
 
 		wp_send_json_success(

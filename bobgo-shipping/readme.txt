@@ -5,7 +5,7 @@ Tags: shipping, woocommerce, courier, delivery, tracking
 Requires at least: 6.4
 Tested up to: 7.1
 Requires PHP: 8.0
-Stable tag: 4.0.58
+Stable tag: 4.0.87
 WC requires at least: 9.0
 WC tested up to: 11.1
 License: GPLv2 or later
@@ -96,7 +96,7 @@ This plugin connects to external third-party services to provide shipping rate c
 * Service: [Bob Go](https://www.bobgo.co.za/) order management
 * Endpoints: `api.bobgo.co.za/v2/orders` (POST/PATCH/GET)
 * Data sent: Store identifier, WooCommerce order ID and number, customer name, email, phone, billing and shipping addresses, line items (name, quantity, price, SKU, dimensions), totals, taxes, discounts, payment status, currency, and any merchant-configured custom order field mappings. When a tracking webhook arrives for an order without a stored Bob Go reference, the shipment tracking reference or order number is sent to look up the matching Bob Go order.
-* When: When a WooCommerce order reaches a syncable status (processing, on-hold, completed, shipped, partially-shipped) — and again on subsequent edits, status changes, and the hourly reconciliation job. Authenticated with the merchant's Bob Go API key.
+* When: When a WooCommerce order reaches a syncable status (processing, on-hold, completed, shipped, partially-shipped) — and again on subsequent edits, status changes, and the automatic reconciliation check (hourly by default; it can run less often or be turned off under Advanced). Authenticated with the merchant's Bob Go API key.
 * [Terms & Conditions](https://www.bobgo.co.za/terms-conditions)
 * [Privacy Policy](https://www.bob.co.za/privacy-policy)
 
@@ -153,6 +153,45 @@ To regenerate the compiled assets from source:
 Individual builds are available via `npm run block:build` (block), `npm run assets:build` (frontend JS), and `npm run build:css` (SCSS).
 
 == Changelog ==
+
+= 4.0.87 =
+* A cancellation Bob Go delivers late no longer cancels an order that was reopened in the meantime. When Bob Go could not deliver a cancellation straight away it retried it later with the order as it was then, so an order set back to Processing in WooCommerce was cancelled again, with a new "Order cancelled on Bob Go." note, while Bob Go still showed it as Processing. The plugin now notes when Bob Go reopened the order and ignores a cancellation taken before that. A cancellation made after the reopen still applies.
+
+= 4.0.81 =
+* The Background Jobs card on the Overview now shows when orders are checked automatically: the frequency chosen under Advanced, Automatic Reconciliation, when orders were last checked and, in the store's timezone, when the next check is due. At Twice a day or Once a day the card used to show the hourly background job's countdown as the next check, and its last run as the last check, even when that run had not checked orders. The countdown is now labelled as the next background job run. When the check is off, the store is not connected, or the queue is not running on schedule, no next time is shown.
+
+= 4.0.79 =
+* Orders sent to Bob Go before this update keep Address Line 2 when something changes on Bob Go, such as a tag or a status. Bob Go still holds those orders as the older plugin sent them, without Line 2, and the plugin read that as an address edited on Bob Go: it cleared Line 2 in WooCommerce, added "Delivery address updated from Bob Go." and stopped the corrected address from being sent. Those orders now send Line 2 the next time they are updated in WooCommerce, and an address genuinely edited on Bob Go still comes back.
+* An order fulfilled only in part on Bob Go no longer moves to Completed. A buyer collection for some of the items, or a delivered courier shipment carrying some of them, completed the whole order and sent the customer the completed-order email while items were still to come. The order now stays Processing (or Partially shipped) until every item is fulfilled, as it does on Bob Go.
+* A cancelled order set back to Processing reopens on Bob Go however it gets there. Moving it through On hold or Pending payment first, as with an EFT order cancelled for non-payment, left it cancelled on Bob Go.
+* A cancelled order being reopened is no longer cancelled again a second later. When its payment status changed too, the plugin sent the payment change ahead of the reopen, and Bob Go's reply to it, still saying cancelled, cancelled the WooCommerce order again.
+* A trashed order stays in the Trash. Bob Go's confirmation of the cancellation that trashing sends took it back out as Cancelled.
+* Rates at checkout send the address as the buyer typed it, as orders do since 4.0.77, so "Units 3 & 4" no longer reaches Bob Go as "Units 3 &amp; 4".
+
+= 4.0.77 =
+* A company name, address or customer name with an ampersand now reaches Bob Go as the buyer typed it. WooCommerce's block checkout stores the "&" in "Cedar & Finch" as an HTML code, and the plugin sent that on, so Bob Go showed the code instead of "&" on the delivery address. Orders already on Bob Go are corrected the next time they are updated in WooCommerce.
+
+= 4.0.76 =
+* Address Line 2 now reaches Bob Go on orders and on rates at checkout, so unit, building and complex details get to the courier. When the buyer gives a suburb, Line 2 is added to the street address ("1 Dikkop Avenue, Unit 4") unless it repeats the suburb. Without a suburb, Line 2 is sent as the suburb, as the previous integration did. Orders already on Bob Go pick up Line 2 the next time they are updated. An address edited on Bob Go comes back to WooCommerce with Line 2 still in its own field.
+
+= 4.0.75 =
+* An order fulfilled on Bob Go as a buyer collection now moves to Completed in WooCommerce once the collection is ready, the way a delivered courier shipment completes its order. The plugin used to ignore buyer collections, so these orders stayed Processing, merchants had to complete them by hand, and customers never got WooCommerce's completed-order email. Orders already stuck in Processing complete as the plugin's regular order check reaches them.
+
+= 4.0.74 =
+* The plugin no longer registers its webhooks while no webhook secret is saved, and no longer registers them again every day while Bob Go's updates are refused because the saved secret does not match Bob Go's. Without a matching secret every update from Bob Go is refused, Bob Go switches the webhooks off after three days, and the plugin used to register them again, so the store went on missing tracking, fulfilment and order updates. The Overview and the Connection tab now say when the secret is missing or does not match, and where to find it in Bob Go. Saving the secret registers the webhooks straight away.
+
+= 4.0.72 =
+* An order still awaiting payment when the plugin first tried to send it now reaches Bob Go once it is paid, even when the payment lands while that first attempt is waiting or running. The plugin logged that it would try again in 60 seconds but never queued the next attempt, so such an order stayed off Bob Go until someone edited it. It now keeps trying every minute for up to an hour, as intended. The retry after Bob Go could not be reached while checking whether an order already exists there was lost the same way, and is fixed too.
+
+= 4.0.71 =
+* The hourly check no longer sends unchanged orders to other systems connected to the store, such as Stock2Shop. It saved every order it looked at, even when nothing about the order had changed, and each save fired WooCommerce's "Order updated" webhooks, so a connected system received every active order again every hour. An order is now saved only when Bob Go reports something new for it, such as a new tracking event, a new shipment or a change of status. The same applies to Force Full Reconciliation, and to updates from Bob Go that carry nothing new. As before, an order moves to Completed once every active shipment on it is delivered, and completed orders are not checked again.
+* You can now choose how often the plugin checks active orders with Bob Go: every hour (the default), twice a day, once a day, or not at all. The setting is under WooCommerce → Bob Go → Advanced → Automatic Reconciliation. Updates Bob Go sends to the store, the daily webhook health check and Force Full Reconciliation keep working at every setting.
+
+= 4.0.70 =
+* An EFT order confirmed by moving it from On hold to Processing now stays New on Bob Go, so it appears in the New + Paid list used to print packing slips. Since 4.0.58 the plugin sent Processing to Bob Go on every move into Processing, which skipped such an order straight past New before its packing slip was generated. Bob Go now receives only that the order is paid, and moves it to Processing itself when its packing slip is generated. Moving an order back to Processing from Cancelled or Completed still reopens it on Bob Go, as before.
+
+= 4.0.59 =
+* A paid order moved to a custom order status no longer shows as Unpaid on Bob Go. Statuses added by the store or by another plugin, such as "Waiting for Script" or "Backorder", say nothing about payment, but the plugin read every status it did not recognise as unpaid, so a paid order turned Unpaid on Bob Go whenever it passed through one and Paid again when it went back to Processing. Those statuses now report what WooCommerce has recorded: an order WooCommerce has marked as paid stays paid. On hold works the same way, so a paid order put on hold, for example while waiting for stock, stays paid on Bob Go instead of showing its payment as pending. An unpaid order on hold still shows as pending, and Pending payment, Failed, Cancelled and Refunded are unchanged. An order already showing the wrong payment status on Bob Go is corrected the next time it is updated in WooCommerce.
 
 = 4.0.58 =
 * Order updates no longer send the order's item list to Bob Go when nothing about the items has changed. Bob Go treats the list it receives as the complete set, so an item it holds that the update leaves out is deleted — and when that item has already been shipped, Bob Go refuses the whole update, taking the address or status change sent with it. One store spent a day with an order failing to update every hour for this reason. The list is still sent in full when an order is created, and whenever the items genuinely change.

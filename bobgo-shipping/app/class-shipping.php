@@ -583,24 +583,33 @@ class Shipping extends WC_Shipping_Method {
 			$address = $package['destination']['address'];
 		}
 
-		// Resolve suburb / local area from checkout fields.
-		$local_area         = '';
+		$suburb             = '';
 		$is_checkout_blocks = isset( $package['destination']['is_checkout_blocks'] ) && 'true' === $package['destination']['is_checkout_blocks'];
 		if ( $is_checkout_blocks && ! empty( $package['destination']['cb_shipping_suburb'] ) ) {
-			$local_area = $package['destination']['cb_shipping_suburb'];
+			$suburb = $package['destination']['cb_shipping_suburb'];
 		} elseif ( ! empty( $package['destination']['shipping_suburb'] ) ) {
-			$local_area = $package['destination']['shipping_suburb'];
+			$suburb = $package['destination']['shipping_suburb'];
 		}
 
-		return [
-			'company'        => '',
-			'street_address' => $address,
-			'local_area'     => $local_area,
-			'city'           => $package['destination']['city'] ?? '',
-			'zone'           => $package['destination']['state'] ?? '',
-			'country'        => $package['destination']['country'] ?? '',
-			'code'           => $package['destination']['postcode'] ?? '',
-		];
+		$street = DeliveryAddress::to_bob_go(
+			(string) $address,
+			(string) ( $package['destination']['address_2'] ?? '' ),
+			(string) $suburb
+		);
+
+		// Plain text, as the order sync sends it: the block checkout stores "&" as "&amp;".
+		return array_map(
+			[ OrderSync::class, 'plain_text' ],
+			[
+				'company'        => '',
+				'street_address' => $street['street_address'],
+				'local_area'     => $street['local_area'],
+				'city'           => $package['destination']['city'] ?? '',
+				'zone'           => $package['destination']['state'] ?? '',
+				'country'        => $package['destination']['country'] ?? '',
+				'code'           => $package['destination']['postcode'] ?? '',
+			]
+		);
 	}
 
 	/**

@@ -39,6 +39,34 @@ class Webhook {
 	const SIGNATURE_HEADER = 'Bobgo-Webhook-Signature';
 
 	/**
+	 * Transient set while a signature failure has been logged recently.
+	 */
+	const TRANSIENT_SIGNATURE_FAILURE_LOGGED = 'bobgo_webhook_signature_failure_logged';
+
+	/**
+	 * Minimum time between two logged signature failures, in seconds.
+	 */
+	const SIGNATURE_FAILURE_LOG_INTERVAL = 10 * MINUTE_IN_SECONDS;
+
+	/**
+	 * Header Bob Go sets to "webhook" on every delivery, signed or not. Bob Go
+	 * only signs when the account has a webhook secret, so a delivery refused
+	 * for its signature may carry no signature at all; this header is what
+	 * tells it apart from anything else posting to the public endpoint.
+	 */
+	const DELIVERY_TYPE_HEADER = 'X-BobGroup-Type';
+
+	/**
+	 * Option holding the Unix time Bob Go's deliveries started being refused
+	 * for their signature while a webhook secret is saved: the secret here
+	 * does not match Bob Go's. Cleared by the next delivery that verifies and
+	 * whenever the secret is saved or cleared. While it is set the daily
+	 * health check does not re-register, because Bob Go would disable the new
+	 * subscriptions the same way.
+	 */
+	const OPTION_SIGNATURE_REJECTED = 'bobgo_webhook_signature_rejected';
+
+	/**
 	 * Webhook topics.
 	 */
 	const TOPIC_TRACKING_UPDATED    = 'tracking/updated';
@@ -140,6 +168,78 @@ class Webhook {
 	}
 
 	/**
+	 * Record a refused signature, at most once per SIGNATURE_FAILURE_LOG_INTERVAL.
+	 *
+	 * The endpoint is public, so anyone can send it unsigned requests. Logging
+	 * every one would let them grow the sync log and the WooCommerce log without
+	 * limit. One row per interval still shows a merchant or support that the
+	 * webhook secret is wrong.
+	 *
+	 * @return void
+	 */
+	private static function log_signature_failure(): void {
+		if ( false !== get_transient( self::TRANSIENT_SIGNATURE_FAILURE_LOGGED ) ) {
+			return;
+		}
+
+		set_transient( self::TRANSIENT_SIGNATURE_FAILURE_LOGGED, 1, self::SIGNATURE_FAILURE_LOG_INTERVAL );
+
+		self::log(
+			sprintf(
+				'Webhook signature verification failed. Further failures in the next %d minutes are refused without being logged.',
+				self::SIGNATURE_FAILURE_LOG_INTERVAL / MINUTE_IN_SECONDS
+			),
+			'warning'
+		);
+		self::log_webhook( 0, 'webhook_rejected', [], false, '', 'Invalid webhook signature', 403 );
+	}
+
+	/**
+	 * Record that a Bob Go delivery was refused while a webhook secret is saved.
+	 *
+	 * Only a request carrying Bob Go's delivery header counts, so a stray post
+	 * to the public endpoint cannot stop the health check from healing a store
+	 * whose secret is fine. With no secret saved nothing is recorded: that is
+	 * reported as a missing secret, not a mismatch. The time is written once
+	 * and kept until cleared, so this costs one write per mismatch rather than
+	 * one per delivery.
+	 *
+	 * @param WP_REST_Request $request The refused request.
+	 * @return void
+	 */
+	private static function note_signature_rejection( WP_REST_Request $request ): void {
+		if ( 'webhook' !== $request->get_header( self::DELIVERY_TYPE_HEADER ) ) {
+			return;
+		}
+
+		if ( '' === Api::get_webhook_secret() || self::signature_rejected_since() > 0 ) {
+			return;
+		}
+
+		update_option( self::OPTION_SIGNATURE_REJECTED, time(), true );
+	}
+
+	/**
+	 * Forget a recorded signature mismatch: a delivery verified, or the secret changed.
+	 *
+	 * @return void
+	 */
+	public static function clear_signature_rejection(): void {
+		if ( self::signature_rejected_since() > 0 ) {
+			delete_option( self::OPTION_SIGNATURE_REJECTED );
+		}
+	}
+
+	/**
+	 * When Bob Go's deliveries started being refused for their signature.
+	 *
+	 * @return int Unix time, or 0 when no mismatch is recorded.
+	 */
+	public static function signature_rejected_since(): int {
+		return (int) get_option( self::OPTION_SIGNATURE_REJECTED, 0 );
+	}
+
+	/**
 	 * Handle incoming webhook request.
 	 *
 	 * @param WP_REST_Request $request The REST request.
@@ -148,10 +248,12 @@ class Webhook {
 	public static function handle_webhook( WP_REST_Request $request ): WP_REST_Response {
 		// Authenticate first — unauthenticated callers must not reach the JSON parser or topic router.
 		if ( ! self::verify_signature( $request ) ) {
-			self::log( 'Webhook signature verification failed.', 'warning' );
-			self::log_webhook( 0, 'webhook_rejected', [], false, '', 'Invalid webhook signature', 403 );
+			self::note_signature_rejection( $request );
+			self::log_signature_failure();
 			return new WP_REST_Response( [ 'error' => 'Invalid webhook signature' ], 403 );
 		}
+
+		self::clear_signature_rejection();
 
 		$body = $request->get_json_params();
 
@@ -305,10 +407,11 @@ class Webhook {
 	/**
 	 * Apply the inbound `delivery_address` from an `order/updated` webhook to the WC order.
 	 *
-	 * Mirrors the field mapping used by OrderSync::format_delivery_address():
-	 * shipping address when WC has one populated, otherwise billing. Resolves the
-	 * country name back to ISO-2 via WC's country list. If anything changed, the
-	 * stored sync hash is refreshed to the post-change value so the outbound
+	 * Writes to the address OrderSync::format_delivery_address() sends: shipping
+	 * when WC has one populated, otherwise billing. Resolves the country name
+	 * back to ISO-2 via WC's country list. An address Bob Go already had (see
+	 * is_known_address()) changes nothing. If anything changed, the stored sync
+	 * hash is refreshed to the post-change value so the outbound
 	 * `on_order_updated` dirty-check matches and the change isn't echoed back.
 	 *
 	 * @param \WC_Order            $order WC order resolved by the webhook handler.
@@ -325,28 +428,16 @@ class Webhook {
 			|| ! empty( $order->get_shipping_city() )
 			|| ! empty( $order->get_shipping_postcode() );
 
+		// Line 2 as plain text, the way it was sent, so from_bob_go() finds it in the street address.
 		if ( $has_shipping ) {
-			$current         = [
-				'company'   => (string) $order->get_shipping_company(),
-				'address_1' => (string) $order->get_shipping_address_1(),
-				'city'      => (string) $order->get_shipping_city(),
-				'state'     => (string) $order->get_shipping_state(),
-				'postcode'  => (string) $order->get_shipping_postcode(),
-				'country'   => (string) $order->get_shipping_country(),
-			];
-			$suburb_meta_key = '_shipping_suburb';
+			$current_country   = (string) $order->get_shipping_country();
+			$current_address_2 = OrderSync::plain_text( $order->get_shipping_address_2() );
+			$suburb_meta_key   = '_shipping_suburb';
 		} else {
-			$current         = [
-				'company'   => (string) $order->get_billing_company(),
-				'address_1' => (string) $order->get_billing_address_1(),
-				'city'      => (string) $order->get_billing_city(),
-				'state'     => (string) $order->get_billing_state(),
-				'postcode'  => (string) $order->get_billing_postcode(),
-				'country'   => (string) $order->get_billing_country(),
-			];
-			$suburb_meta_key = '_billing_suburb';
+			$current_country   = (string) $order->get_billing_country();
+			$current_address_2 = OrderSync::plain_text( $order->get_billing_address_2() );
+			$suburb_meta_key   = '_billing_suburb';
 		}
-		$current['suburb'] = (string) $order->get_meta( $suburb_meta_key );
 
 		$incoming = [
 			'company'   => sanitize_text_field( (string) ( $address['company'] ?? '' ) ),
@@ -354,7 +445,7 @@ class Webhook {
 			'city'      => sanitize_text_field( (string) ( $address['city'] ?? '' ) ),
 			'state'     => sanitize_text_field( (string) ( $address['zone'] ?? '' ) ),
 			'postcode'  => sanitize_text_field( (string) ( $address['code'] ?? '' ) ),
-			'country'   => self::resolve_country_iso( (string) ( $address['country'] ?? '' ), $current['country'] ),
+			'country'   => self::resolve_country_iso( (string) ( $address['country'] ?? '' ), $current_country ),
 			'suburb'    => sanitize_text_field( (string) ( $address['local_area'] ?? '' ) ),
 		];
 
@@ -372,34 +463,93 @@ class Webhook {
 			return;
 		}
 
-		if ( $current === $incoming ) {
+		$fingerprint = OrderSync::address_fingerprint( self::as_sent_address( $incoming ) );
+		if ( self::is_known_address( $order, $fingerprint ) ) {
 			return;
+		}
+
+		$lines = DeliveryAddress::from_bob_go( $incoming['address_1'], $incoming['suburb'], $current_address_2 );
+
+		// Versions before 4.0.76 never sent Line 2, so its absence from the copy
+		// they sent doesn't mean it was edited out on Bob Go.
+		if ( '' === (string) $order->get_meta( OrderSync::META_ADDRESS_HASH ) && '' === $lines['address_2'] ) {
+			$lines['address_2'] = $current_address_2;
 		}
 
 		if ( $has_shipping ) {
 			$order->set_shipping_company( $incoming['company'] );
-			$order->set_shipping_address_1( $incoming['address_1'] );
+			$order->set_shipping_address_1( $lines['address_1'] );
+			$order->set_shipping_address_2( $lines['address_2'] );
 			$order->set_shipping_city( $incoming['city'] );
 			$order->set_shipping_state( $incoming['state'] );
 			$order->set_shipping_postcode( $incoming['postcode'] );
 			$order->set_shipping_country( $incoming['country'] );
 		} else {
 			$order->set_billing_company( $incoming['company'] );
-			$order->set_billing_address_1( $incoming['address_1'] );
+			$order->set_billing_address_1( $lines['address_1'] );
+			$order->set_billing_address_2( $lines['address_2'] );
 			$order->set_billing_city( $incoming['city'] );
 			$order->set_billing_state( $incoming['state'] );
 			$order->set_billing_postcode( $incoming['postcode'] );
 			$order->set_billing_country( $incoming['country'] );
 		}
-		$order->update_meta_data( $suburb_meta_key, $incoming['suburb'] );
+		$order->update_meta_data( $suburb_meta_key, $lines['suburb'] );
 
 		// Refresh the sync hash so on_order_updated's dirty check sees the new
 		// state as already-synced and does not echo the change back to Bob Go.
 		$order->update_meta_data( '_bobgo_sync_hash', OrderSync::compute_sync_hash( $order ) );
+		$order->update_meta_data( OrderSync::META_ADDRESS_HASH, $fingerprint );
 
 		$order->add_order_note( __( 'Delivery address updated from Bob Go.', 'bobgo-shipping' ) );
 
 		$order->save();
+	}
+
+	/**
+	 * Whether Bob Go already had this delivery address, so the webhook repeats
+	 * it rather than reporting an edit made on Bob Go.
+	 *
+	 * Bob Go sends order/updated for any change to the order, such as a tag or
+	 * its status, and for the plugin's own updates. Its address is then the one
+	 * the plugin sends now, or the one it last sent or took from Bob Go. An order
+	 * last sent by a version before 4.0.76 has no record of that, and Bob Go
+	 * keeps the address those versions sent until the order is next sent.
+	 * Comparing only with what the plugin sends now read that older copy as an
+	 * edit: Line 2 was cleared and the order stamped as synced.
+	 *
+	 * @param \WC_Order $order       The order.
+	 * @param string    $fingerprint Fingerprint of the inbound address.
+	 * @return bool
+	 */
+	private static function is_known_address( \WC_Order $order, string $fingerprint ): bool {
+		if ( OrderSync::address_fingerprint( OrderSync::format_delivery_address( $order ) ) === $fingerprint ) {
+			return true;
+		}
+
+		$known = (string) $order->get_meta( OrderSync::META_ADDRESS_HASH );
+		if ( '' !== $known ) {
+			return $known === $fingerprint;
+		}
+
+		return OrderSync::address_fingerprint( OrderSync::format_legacy_delivery_address( $order ) ) === $fingerprint;
+	}
+
+	/**
+	 * An inbound address in the shape OrderSync::format_delivery_address() returns.
+	 *
+	 * @param array<string, string> $incoming Sanitised incoming address fields.
+	 * @return array<string, string>
+	 */
+	private static function as_sent_address( array $incoming ): array {
+		return [
+			'company'        => $incoming['company'],
+			'street_address' => $incoming['address_1'],
+			'local_area'     => $incoming['suburb'],
+			'city'           => $incoming['city'],
+			'zone'           => $incoming['state'],
+			'country'        => $incoming['country'],
+			'code'           => $incoming['postcode'],
+		];
 	}
 
 	/**
@@ -466,8 +616,10 @@ class Webhook {
 	 * Idempotent by design: `order/updated` carries the full order object and
 	 * re-fires on any field change (bulk paths fire unconditionally), so this can
 	 * receive `status: cancelled` on webhooks that are not the cancellation event
-	 * itself. Already-cancelled orders return early, and WC no-ops a same-status
-	 * transition regardless.
+	 * itself. Already-cancelled and trashed orders return early, and WC no-ops a
+	 * same-status transition regardless. So does an order WooCommerce is
+	 * reopening, while Bob Go still holds the cancellation it is moving away from,
+	 * and a cancellation snapshot taken before Bob Go reopened the order.
 	 *
 	 * Two outbound echoes are neutralised here: the status-changed hook is
 	 * covered by a loop-guard transient set immediately before the transition,
@@ -493,7 +645,23 @@ class Webhook {
 
 		// Already cancelled: nothing to do. WC would no-op the same-status
 		// transition anyway, but returning here avoids a redundant save/note.
-		if ( $order->has_status( 'cancelled' ) ) {
+		// A trashed order was cancelled on Bob Go by the trashing, and this is
+		// Bob Go echoing that. Cancelling it would take it out of the Trash.
+		if ( $order->has_status( [ 'cancelled', 'trash' ] ) ) {
+			return;
+		}
+
+		// WooCommerce has moved the order out of Cancelled and Processing has not
+		// reopened it on Bob Go yet, so this is the cancellation Bob Go already
+		// held, repeated in its echo of an update, not a new one.
+		if ( 'cancelled' === $order->get_meta( OrderSync::META_REOPEN_FROM ) ) {
+			return;
+		}
+
+		// Bob Go retries a delivery it could not make, with the order as it was
+		// when the update was queued. One that arrives after the reopen is a
+		// cancellation Bob Go has since moved the order away from.
+		if ( self::is_cancellation_before_reopen( $order, $data ) ) {
 			return;
 		}
 
@@ -514,6 +682,33 @@ class Webhook {
 		$order->set_status( 'cancelled', __( 'Order cancelled on Bob Go.', 'bobgo-shipping' ) );
 		$order->update_meta_data( '_bobgo_sync_hash', OrderSync::compute_sync_hash( $order ) );
 		$order->save();
+	}
+
+	/**
+	 * Whether a cancellation update carries an order snapshot taken before Bob Go
+	 * reopened the order.
+	 *
+	 * Both times are Bob Go's own `time_modified`, so the two clocks never meet.
+	 * A snapshot taken at the reopen or later is a genuine cancellation. When
+	 * either time is missing or unreadable the update is treated as genuine, as
+	 * it was before this check existed.
+	 *
+	 * @param \WC_Order            $order WC order resolved by the webhook handler.
+	 * @param array<string, mixed> $data  Webhook payload from Bob Go.
+	 * @return bool
+	 */
+	private static function is_cancellation_before_reopen( \WC_Order $order, array $data ): bool {
+		$reopened_at   = $order->get_meta( OrderSync::META_REOPENED_AT );
+		$snapshot_time = $data['time_modified'] ?? '';
+		if ( ! is_string( $reopened_at ) || '' === $reopened_at || ! is_string( $snapshot_time ) || '' === $snapshot_time ) {
+			return false;
+		}
+
+		try {
+			return new \DateTimeImmutable( $snapshot_time ) < new \DateTimeImmutable( $reopened_at );
+		} catch ( \Exception $exception ) {
+			return false;
+		}
 	}
 
 	/**
@@ -632,9 +827,20 @@ class Webhook {
 	 * Deregisters all existing webhooks first to prevent duplicates and
 	 * remove stale topics, then registers only the desired topics.
 	 *
+	 * Refused while no webhook secret is saved. Every delivery would be
+	 * rejected with a 403, Bob Go disables a subscription after three days of
+	 * those, and the next registration starts the same cycle again.
+	 *
 	 * @return array{success: bool, message: string}
 	 */
 	public static function register_subscriptions(): array {
+		if ( '' === Api::get_webhook_secret() ) {
+			return [
+				'success' => false,
+				'message' => __( 'No webhook secret is saved, so webhooks were not registered. Copy the webhook secret from Settings → Webhook subscriptions in Bob Go, paste it on the Connection tab and press Save Connection.', 'bobgo-shipping' ),
+			];
+		}
+
 		// Registering expresses intent to be connected — clear any deliberate
 		// disconnect so the daily health check resumes watching this store.
 		self::mark_deliberately_disconnected( false );
@@ -929,7 +1135,22 @@ class Webhook {
 			return;
 		}
 
-		self::log( 'Webhook health check: ' . implode( ', ', $unhealthy ) . ' missing or inactive on Bob Go; re-registering subscriptions.', 'warning' );
+		// Re-registering would not heal either of these. Bob Go would disable the
+		// new subscriptions after three more days of refused deliveries, and the
+		// next check would register them again. The Overview tells the merchant
+		// what to fix; saving the secret registers the webhooks.
+		$unhealthy_list = implode( ', ', $unhealthy );
+		if ( '' === Api::get_webhook_secret() ) {
+			self::log( "Webhook health check: {$unhealthy_list} missing or inactive on Bob Go, but no webhook secret is saved; not re-registering until one is.", 'warning' );
+			return;
+		}
+
+		if ( self::signature_rejected_since() > 0 ) {
+			self::log( "Webhook health check: {$unhealthy_list} missing or inactive on Bob Go, and Bob Go's deliveries were refused because the webhook secret saved here does not match Bob Go's; not re-registering until the secret is saved again.", 'warning' );
+			return;
+		}
+
+		self::log( "Webhook health check: {$unhealthy_list} missing or inactive on Bob Go; re-registering subscriptions.", 'warning' );
 
 		// register_subscriptions() maintains the registered-marker itself
 		// (true on success, false on a definitive failure), so the Overview
@@ -1643,6 +1864,11 @@ class Webhook {
 	 * local records, full-replaces _bobgo_shipments meta (API is source of truth),
 	 * determines fulfillment status, and updates the order accordingly.
 	 *
+	 * The order is saved only when its shipments or its status change. Otherwise
+	 * only the refresh timestamp is written, without the save that fires the
+	 * store's "Order updated" webhooks. Callers must pass an order with no unsaved
+	 * changes: in that case any pending meta would be written without the save.
+	 *
 	 * @param \WC_Order $order     The WooCommerce order.
 	 * @param string    $order_ref The Bob Go order reference.
 	 * @param bool      $changed   Out-param set to true only when the shipment data
@@ -1682,11 +1908,18 @@ class Webhook {
 		// Group fulfillments by shipment ID.
 		$shipment_groups = [];
 		foreach ( $fulfillment_list as $entry ) {
-			$of       = $entry['order_fulfillment'] ?? $entry;
-			$shipment = $entry['shipment'] ?? [];
+			$of               = $entry['order_fulfillment'] ?? $entry;
+			$shipment         = $entry['shipment'] ?? [];
+			$buyer_collection = $entry['buyer_collection'] ?? [];
 
 			$tracking_ref = $shipment['tracking_reference'] ?? $of['method_reference'] ?? '';
 			$sid          = ! empty( $shipment['id'] ) ? (string) $shipment['id'] : $tracking_ref;
+
+			// A buyer collection has no shipment and no reference, so it is keyed
+			// by its own id.
+			if ( empty( $sid ) && ! empty( $buyer_collection['id'] ) ) {
+				$sid = 'buyer-collection-' . $buyer_collection['id'];
+			}
 
 			if ( empty( $sid ) ) {
 				continue;
@@ -1731,7 +1964,9 @@ class Webhook {
 					'courier_slug'             => $courier_slug,
 					'tracking_number'          => sanitize_text_field( $tracking_ref ),
 					'tracking_url'             => esc_url_raw( $tracking_url ),
-					'status'                   => sanitize_text_field( $shipment['status'] ?? $of['method_status'] ?? $of['status'] ?? '' ),
+					// A buyer collection's own status is read first: marking it collected
+					// does not update the fulfillment's method_status.
+					'status'                   => sanitize_text_field( $shipment['status'] ?? $buyer_collection['status'] ?? $of['method_status'] ?? $of['status'] ?? '' ),
 					'submission_status'        => sanitize_text_field( $shipment['submission_status'] ?? '' ),
 					'service_level'            => sanitize_text_field( $shipment['service_level'] ?? $of['service_level'] ?? '' ),
 					'service_level_code'       => sanitize_text_field( $shipment['service_level_code'] ?? $of['service_level_code'] ?? '' ),
@@ -1780,7 +2015,9 @@ class Webhook {
 		$stored  = is_array( $stored ) ? $stored : [];
 		$changed = self::shipments_fingerprint( $shipments ) !== self::shipments_fingerprint( $stored );
 
-		$order->update_meta_data( '_bobgo_shipments', $shipments );
+		if ( $changed ) {
+			$order->update_meta_data( '_bobgo_shipments', $shipments );
+		}
 		$order->update_meta_data( '_bobgo_last_webhook', gmdate( 'c' ) );
 
 		// Determine fulfillment status (only if custom statuses are enabled).
@@ -1789,8 +2026,7 @@ class Webhook {
 			$new_status = self::determine_fulfillment_status( $order, $shipments );
 		}
 
-		// Check if all shipments are delivered.
-		if ( self::all_shipments_delivered( $shipments ) ) {
+		if ( self::all_shipments_completed( $shipments ) && self::all_items_fulfilled( $order, $shipments ) ) {
 			$new_status = 'completed';
 		}
 
@@ -1817,7 +2053,14 @@ class Webhook {
 			$order->update_meta_data( '_bobgo_sync_hash', OrderSync::compute_sync_hash( $order ) );
 		}
 
-		$order->save();
+		if ( $changed || $new_status ) {
+			$order->save();
+		} else {
+			// Nothing changed but the refresh timestamp. A full save would fire the
+			// store's "Order updated" webhooks for an unchanged order, which every
+			// hourly reconciliation pass did (ticket #53).
+			OrderQuery::save_meta_without_order_update( $order );
+		}
 
 		// Only note when the shipment data actually changed — otherwise every webhook
 		// delivery and hourly reconciliation pass would append an identical
@@ -2017,12 +2260,67 @@ class Webhook {
 	}
 
 	/**
+	 * Whether the active shipments fulfil every item's full quantity.
+	 *
+	 * Every shipment being delivered or ready for collection is not enough to
+	 * complete the order: a partial fulfilment leaves items to send, and Bob Go
+	 * keeps its own order open until they are.
+	 *
+	 * @param \WC_Order                        $order     The order.
+	 * @param array<int, array<string, mixed>> $shipments Shipments data.
+	 * @return bool
+	 */
+	public static function all_items_fulfilled( \WC_Order $order, array $shipments ): bool {
+		$fulfilled_qty = self::calculate_fulfilled_qty( $shipments );
+
+		foreach ( $order->get_items() as $item ) {
+			if ( ( $fulfilled_qty[ $item->get_id() ] ?? 0 ) < $item->get_quantity() ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Buyer collection statuses that complete the order. A buyer collection is
+	 * never delivered: Bob Go completes its order once the collection is ready,
+	 * and marking it collected later sends the store no webhook.
+	 *
+	 * @var string[]
+	 */
+	private const COMPLETED_COLLECTION_STATUSES = [ 'ready-for-collection', 'buyer-collected' ];
+
+	/**
 	 * Check if all shipments have "delivered" status.
 	 *
 	 * @param array<int, array<string, mixed>> $shipments Shipments data.
 	 * @return bool
 	 */
 	public static function all_shipments_delivered( array $shipments ): bool {
+		return self::all_active_shipments_in_status( $shipments, [ 'delivered' ] );
+	}
+
+	/**
+	 * Whether every shipment is finished: delivered, or a buyer collection Bob Go
+	 * has completed. The order completes once the items are all fulfilled too
+	 * (see all_items_fulfilled()).
+	 *
+	 * @param array<int, array<string, mixed>> $shipments Shipments data.
+	 * @return bool
+	 */
+	public static function all_shipments_completed( array $shipments ): bool {
+		return self::all_active_shipments_in_status( $shipments, array_merge( [ 'delivered' ], self::COMPLETED_COLLECTION_STATUSES ) );
+	}
+
+	/**
+	 * Whether every active shipment has one of the given statuses.
+	 *
+	 * @param array<int, array<string, mixed>> $shipments Shipments data.
+	 * @param string[]                         $statuses  Statuses that count.
+	 * @return bool
+	 */
+	private static function all_active_shipments_in_status( array $shipments, array $statuses ): bool {
 		if ( empty( $shipments ) ) {
 			return false;
 		}
@@ -2036,7 +2334,7 @@ class Webhook {
 				continue;
 			}
 			$active_seen = true;
-			if ( 'delivered' !== ( $shipment['status'] ?? '' ) ) {
+			if ( ! in_array( $shipment['status'] ?? '', $statuses, true ) ) {
 				return false;
 			}
 		}
